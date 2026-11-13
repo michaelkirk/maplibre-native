@@ -477,6 +477,12 @@ public:
   std::vector<MLNAnnotationTag> _annotationsNearbyLastTap;
   CGPoint _initialImplicitCalloutViewOffset;
   NSDate *_userLocationAnimationCompletionDate;
+  /// The user location annotation glides between these coordinates, so it moves smoothly even while the camera moves.
+  CLLocationCoordinate2D _userLocationAnimationStartCoordinate;
+  CLLocationCoordinate2D _userLocationAnimationEndCoordinate;
+  CFTimeInterval _userLocationAnimationStartTime;
+  NSTimeInterval _userLocationAnimationDuration;
+  BOOL _isAnimatingUserLocation;
   /// True if a willChange notification has been issued for shape annotation layers and a didChange
   /// notification is pending.
   BOOL _isChangingAnnotationLayers;
@@ -1018,6 +1024,8 @@ public:
   _pendingLatitude = NAN;
   _pendingLongitude = NAN;
   _targetCoordinate = kCLLocationCoordinate2DInvalid;
+  _userLocationAnimationStartCoordinate = kCLLocationCoordinate2DInvalid;
+  _userLocationAnimationEndCoordinate = kCLLocationCoordinate2DInvalid;
 
   _shouldRequestAuthorizationToUseLocationServices = YES;
 
@@ -1605,6 +1613,10 @@ public:
   if (([UIApplication sharedApplication].applicationState == UIApplicationStateBackground) &&
       ![self supportsBackgroundRendering]) {
     return;
+  }
+
+  if (_isAnimatingUserLocation) {
+    [self updateUserLocationAnnotationView];
   }
 
   if (self.needsDisplayRefresh || (self.pendingCompletionBlocks.count > 0)) {
@@ -6289,12 +6301,6 @@ static void *windowScreenContext = &windowScreenContext;
     }
   }
 
-  NSTimeInterval userLocationDuration = MLNAnimationDuration;
-  if (oldLocation && !CGPointEqualToPoint(self.userLocationAnnotationView.center, CGPointZero)) {
-    userLocationDuration = MIN([newLocation.timestamp timeIntervalSinceDate:oldLocation.timestamp],
-                               MLNUserLocationAnimationDuration);
-  }
-
   NSTimeInterval cameraDuration = MLNUserLocationAnimationDuration;
   if (self.dynamicNavigationCameraAnimationDuration && oldLocation) {
     cameraDuration = MIN([newLocation.timestamp timeIntervalSinceDate:oldLocation.timestamp],
@@ -6305,6 +6311,16 @@ static void *windowScreenContext = &windowScreenContext;
   // Capture the media time that we're starting the animation, to allow a user
   // to match the animation path.
   _userLocationAnimationReferenceTime = CACurrentMediaTime();
+
+  NSTimeInterval userLocationDuration = MLNAnimationDuration;
+  if (self.userTrackingMode != MLNUserTrackingModeNone &&
+      self.userTrackingState == MLNUserTrackingStateChanged) {
+    // The camera follows the annotation, so they move together.
+    userLocationDuration = cameraDuration;
+  } else if (oldLocation && !CGPointEqualToPoint(self.userLocationAnnotationView.center, CGPointZero)) {
+    userLocationDuration = MIN([newLocation.timestamp timeIntervalSinceDate:oldLocation.timestamp],
+                               MLNUserLocationAnimationDuration);
+  }
   [self updateUserLocationAnnotationViewAnimatedWithDuration:userLocationDuration];
   [self didUpdateLocationWithUserTrackingDuration:cameraDuration completionHandler:completion];
 
@@ -7354,53 +7370,44 @@ static void *windowScreenContext = &windowScreenContext;
 
 - (void)updateUserLocationAnnotationViewAnimatedWithDuration:(NSTimeInterval)duration {
   MLNUserLocationAnnotationView *annotationView = self.userLocationAnnotationView;
-  if (!CLLocationCoordinate2DIsValid(self.userLocation.coordinate)) {
+  CLLocationCoordinate2D coordinate = self.userLocation.coordinate;
+  if (!CLLocationCoordinate2DIsValid(coordinate)) {
     annotationView.hidden = YES;
     return;
   }
 
-  CGPoint userPoint;
-  if (self.userTrackingMode != MLNUserTrackingModeNone &&
-      self.userTrackingState == MLNUserTrackingStateChanged) {
-    userPoint = self.userLocationAnnotationViewCenter;
-  } else {
-    userPoint = MLNPointRounded([self convertCoordinate:self.userLocation.coordinate
-                                          toPointToView:self]);
+  CFTimeInterval now = CACurrentMediaTime();
+  if (coordinate.latitude != _userLocationAnimationEndCoordinate.latitude ||
+      coordinate.longitude != _userLocationAnimationEndCoordinate.longitude) {
+    CLLocationCoordinate2D current = [self userLocationAnimationCoordinateAtTime:now];
+    _userLocationAnimationStartCoordinate = CLLocationCoordinate2DIsValid(current) ? current : coordinate;
+    _userLocationAnimationEndCoordinate = coordinate;
+    _userLocationAnimationStartTime = now;
+    _userLocationAnimationDuration = duration;
+    _userLocationAnimationCompletionDate = [NSDate dateWithTimeIntervalSinceNow:duration];
+    _isAnimatingUserLocation = duration > 0;
   }
+  if (now >= _userLocationAnimationStartTime + _userLocationAnimationDuration) {
+    _isAnimatingUserLocation = NO;
+  }
+
+  // Project the glide every frame, rather than animating between screen points, which go stale when the camera moves.
+  CGPoint userPoint = [self convertCoordinate:[self userLocationAnimationCoordinateAtTime:now]
+                                toPointToView:self];
 
   if (!annotationView.superview) {
     [_mbglView->getView() addSubview:annotationView];
-    // Prevents the view from sliding in from the origin.
-    annotationView.center = userPoint;
   }
 
   if (CGRectContainsPoint(CGRectInset(self.bounds, -MLNAnnotationUpdateViewportOutset.width,
                                       -MLNAnnotationUpdateViewportOutset.height),
                           userPoint)) {
-    // Smoothly move the user location annotation view and callout view to
-    // the new location.
-
-    dispatch_block_t animation = ^{
-      if (self.selectedAnnotation == self.userLocation) {
-        UIView<MLNCalloutView> *calloutView = self.calloutViewForSelectedAnnotation;
-        calloutView.frame = CGRectOffset(calloutView.frame, userPoint.x - annotationView.center.x,
-                                         userPoint.y - annotationView.center.y);
-      }
-      annotationView.center = userPoint;
-    };
-
-    if (duration > 0) {
-      [UIView animateWithDuration:duration
-                            delay:0
-                          options:(UIViewAnimationOptionCurveLinear |
-                                   UIViewAnimationOptionAllowUserInteraction |
-                                   UIViewAnimationOptionBeginFromCurrentState)
-                       animations:animation
-                       completion:NULL];
-    } else {
-      animation();
+    if (self.selectedAnnotation == self.userLocation) {
+      UIView<MLNCalloutView> *calloutView = self.calloutViewForSelectedAnnotation;
+      calloutView.frame = CGRectOffset(calloutView.frame, userPoint.x - annotationView.center.x,
+                                       userPoint.y - annotationView.center.y);
     }
-    _userLocationAnimationCompletionDate = [NSDate dateWithTimeIntervalSinceNow:duration];
+    annotationView.center = userPoint;
 
     annotationView.hidden = NO;
     [annotationView update];
@@ -7413,6 +7420,20 @@ static void *windowScreenContext = &windowScreenContext;
       [self deselectAnnotation:self.selectedAnnotation animated:YES];
     }
   }
+}
+
+/// Where the user location annotation is along its glide at the given media time.
+- (CLLocationCoordinate2D)userLocationAnimationCoordinateAtTime:(CFTimeInterval)time {
+  CLLocationCoordinate2D start = _userLocationAnimationStartCoordinate;
+  CLLocationCoordinate2D end = _userLocationAnimationEndCoordinate;
+  if (!CLLocationCoordinate2DIsValid(start) || _userLocationAnimationDuration <= 0) {
+    return end;
+  }
+  double progress = MIN(MAX((time - _userLocationAnimationStartTime) / _userLocationAnimationDuration, 0.0), 1.0);
+  // The short way around, across the antimeridian if need be.
+  double longitudeDelta = mln::util::wrap(end.longitude - start.longitude, -180.0, 180.0);
+  return CLLocationCoordinate2DMake(start.latitude + (end.latitude - start.latitude) * progress,
+                                    mln::util::wrap(start.longitude + longitudeDelta * progress, -180.0, 180.0));
 }
 
 /// Intended center point of the user location annotation view with respect to
