@@ -581,6 +581,21 @@ TEST(Transform, Camera) {
     ASSERT_DOUBLE_EQ(transform.getLatLng().longitude(), 0);
 }
 
+// Along the equator, longitude is linear on screen, so a linear pan covers equal distances in equal times.
+TEST(Transform, EaseToPansAtTheRequestedPace) {
+    Transform transform;
+    transform.resize({1000, 1000});
+    transform.jumpTo(CameraOptions().withCenter(LatLng{0, 0}).withZoom(10));
+
+    AnimationOptions linear(Seconds(1));
+    linear.easing.emplace(0, 0, 1, 1);
+    transform.easeTo(CameraOptions().withCenter(LatLng{0, 0.4}), linear);
+    for (const double t : {0.25, 0.5, 0.75}) {
+        transform.updateTransitions(transform.getTransitionStart() + Milliseconds(static_cast<int64_t>(t * 1000)));
+        EXPECT_NEAR(0.4 * t, transform.getLatLng().longitude(), 1e-4) << "at t=" << t;
+    }
+}
+
 TEST(Transform, ProjectionMode) {
     Transform transform;
 

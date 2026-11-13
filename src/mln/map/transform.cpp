@@ -111,7 +111,10 @@ void Transform::easeTo(const CameraOptions& inputCamera, const AnimationOptions&
     CameraOptions camera = inputCamera;
 
     Duration duration = animation.duration.value_or(Duration::zero());
-    if (state.getLatLngBounds() == LatLngBounds() && !isGestureInProgress() && duration != Duration::zero()) {
+    // flyTo keeps ground speed constant while zooming, but its path speeds up and slows down a pan at a fixed zoom.
+    const bool isZooming = camera.zoom && *camera.zoom != getZoom();
+    if (state.getLatLngBounds() == LatLngBounds() && !isGestureInProgress() && duration != Duration::zero() &&
+        isZooming) {
         // reuse flyTo, without exaggerated animation, to achieve constant ground speed.
         flyTo(camera, animation, true);
         return;
